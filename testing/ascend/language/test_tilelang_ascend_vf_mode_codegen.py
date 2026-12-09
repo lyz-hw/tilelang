@@ -267,5 +267,43 @@ def test_imported_helper_precedes_vf_definitions():
         assert f"imported_helper({argument})" in helper.group(1), source
 
 
+@tilelang.testing.requires_ascend(support_required="compile-only")
+@pytest.mark.parametrize(("sat", "extra_compute"), [(False, False), (True, False), (False, True)])
+def test_vcvt_saturation_scope(sat, extra_compute):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), O: T.Tensor((256,), "int16")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "int32")
+            o = T.alloc_shared((256,), "int16")
+            T.copy(A, a)
+            with T.SimdVF():
+                va = T.simd.vld(a[0])
+                if extra_compute:
+                    va = T.simd.vadds(va, T.int32(1))
+                T.simd.vsts(o[0], T.simd.vcvt(va, "int16", sat=sat))
+            with T.SimdVF():
+                T.simd.vsts(o[128], T.simd.vcvt(T.simd.vld(a[0]), "int16", sat=True))
+            T.copy(o, O)
+
+    source = lower(main, target="ascend").kernel_source
+    if sat:
+        assert "RS_ENABLE" in source
+        assert "sbitset0(" not in source
+    else:
+        assert "RS_DISABLE" in source
+        assert source.count("set_ctrl(sbitset0(") == 1
+        scoped = re.search(
+            r"asc_sync\(\);\s+"
+            r"const auto (\w+) = get_ctrl\(\);\s+set_ctrl\(sbitset0\(\1, 60\)\);\s+"
+            r"main_kernel_simd_vf_0\([^;]*\);\s+"
+            r"asc_sync\(\);\s+set_ctrl\(\1\);",
+            source,
+        )
+        assert scoped, source
+        assert source.index("asc_init();") < scoped.start()
+        next_vf = re.search(r"^\s+main_kernel_simd_vf_1\(", source, re.MULTILINE)
+        assert next_vf and scoped.end() < next_vf.start(), source
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
