@@ -1228,7 +1228,7 @@ def vcvt(
     src,
     target_dtype: DType,
     mask=None,
-    round="ROUND_R",
+    round=None,
     sat=True,
     part=0,
     mode="MODE_ZEROING",
@@ -1241,14 +1241,14 @@ def vcvt(
         Source vector register holding the input element values.
     target_dtype : T.dtype
         Destination element type, e.g. "float32", "float16", "bfloat16", "float8_e4m3",
-        "float8_e5m2", "float4_e2m1fn", "int32", "int16", "uint16", "int8", "uint8", "int64".
+        "float8_e5m2", "float8_e8m0fnu", "float4_e2m1fn", "int32", "int16", "uint16", "int8", "uint8", "int64".
     mask : VReg (bool)
         Predicate mask; only lanes where mask[i] is true participate and are written.
         Defaults to an all-lanes mask matching the narrower (low-lane) element: the
         source width when widening, the target width when narrowing.
     round : str
         IEEE-754 rounding mode. Valid values:
-        - ``"ROUND_R"`` (default): Round to nearest, ties to even (banker's rounding).
+        - ``"ROUND_R"`` (default except for E8M0): Round to nearest, ties to even (banker's rounding).
         - ``"ROUND_A"``: Round away from zero.
         - ``"ROUND_F"``: Round toward -inf (floor).
         - ``"ROUND_C"``: Round toward +inf (ceiling).
@@ -1259,7 +1259,8 @@ def vcvt(
     sat : bool
         saturation mode for narrow/overflow-prone conversions.
         - ``True`` (default): Saturate to target range on overflow.
-        - ``False``: No sat; out-of-range values wrap.
+        - ``False``: Request non-saturating conversion (RS_DISABLE). For BF16
+          to E8M0, the target may still saturate on overflow.
         Appears in: all float->fp8, f32->f16/bf16, all float->int, integer narrowing.
         Absent from: widening conversions, f16->bf16, s16->f16, s32->f32 (no overflow possible).
     part : int
@@ -1281,6 +1282,10 @@ def vcvt(
     ----------------------------------------
     * Float->Int: f32->s64/s32/s16, f16->s32/s16/s8/u8, bf16->s32.
     * Float->Float: f32->f16/bf16/fp8, f16->fp8/bf16/f32, bf16->fp8/f16/f32/fp4.
+    * A6 supports bf16 <-> float8_e8m0fnu with MODE_ZEROING.
+      Part 0/1 selects even/odd MX scale bytes. Narrowing uses
+      ROUND_C (default) or ROUND_Z. Partial masks follow the
+      source width (b16 or b8).
     * Int->Float: s16/s32/s64->f16/f32, s8/u8->f16.
     * Int->Int: Most s/u{8,16,32,64} widening/narrowing pairs.
     """
@@ -1297,6 +1302,8 @@ def vcvt(
     fp8_dtypes = ("float8_e4m3", "float8_e4m3fn", "float8_e5m2")
     fp4_dtypes = ("float4_e2m1fn",)
 
+    if round is None:
+        round = "ROUND_C" if target_dtype == "float8_e8m0fnu" else "ROUND_R"
     rounds = ("ROUND_R", "ROUND_A", "ROUND_F", "ROUND_C", "ROUND_Z", "ROUND_O", "ROUND_H")
     if round not in rounds:
         raise ValueError(f"Invalid round '{round}'. Must be one of {rounds}")
@@ -1306,7 +1313,7 @@ def vcvt(
     part_x2 = ("PART_EVEN", "PART_ODD")
     part_x4 = ("PART_P0", "PART_P1", "PART_P2", "PART_P3")
     if isinstance(part, tirx.IntImm):
-        part = int(part.value)
+        part = bool(part.value) if str(part.dtype) == "bool" else int(part.value)
 
     modes = ("MODE_ZEROING", "MODE_MERGING")
     if mode not in modes:
@@ -1344,6 +1351,14 @@ def vcvt(
     # 2. Float to Float
     # =========================================================================
 
+    if (src_dtype, target_dtype) in (("bfloat16", "float8_e8m0fnu"), ("float8_e8m0fnu", "bfloat16")):
+        if mode != "MODE_ZEROING":
+            raise ValueError("BF16/E8M0 vcvt requires MODE_ZEROING")
+        if isinstance(part, bool) or not isinstance(part, int) or part not in (0, 1):
+            raise ValueError("BF16/E8M0 vcvt requires part 0 or 1")
+        if target_dtype == "float8_e8m0fnu" and round not in ("ROUND_C", "ROUND_Z"):
+            raise ValueError("BF16 to E8M0 vcvt requires ROUND_C or ROUND_Z")
+
     if src_dtype == "float32":
         if target_dtype in fp16_dtypes:
             return call(round, sat, part_x2[part], mode)
@@ -1359,7 +1374,7 @@ def vcvt(
             return call(part_x2[part], mode)
 
     if src_dtype == "bfloat16":
-        if target_dtype in fp8_dtypes:
+        if target_dtype in fp8_dtypes or target_dtype == "float8_e8m0fnu":
             return call(round, sat, part_x2[part], mode)
         if target_dtype == "float16":
             return call(sat, round, mode)
@@ -1370,6 +1385,9 @@ def vcvt(
 
     if src_dtype in fp8_dtypes and target_dtype == "float32":
         return call(part_x4[part], mode)
+
+    if src_dtype == "float8_e8m0fnu" and target_dtype == "bfloat16":
+        return call(part_x2[part], mode)
 
     if src_dtype in fp4_dtypes and target_dtype == "bfloat16":
         return call(part_x4[part], mode)
