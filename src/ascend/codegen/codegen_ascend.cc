@@ -2531,6 +2531,47 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   else if (op->op.same_as(tl::simd_vcvt())) {
     ICHECK(op->args.size() >= 4 && op->args.size() <= 6);
     DataType elem = op->dtype.element_of();
+    const auto src = op->args[0].dtype().element_of();
+    if (elem.is_float8_e8m0fnu() || src.is_float8_e8m0fnu()) {
+      const bool widen = src.is_float8_e8m0fnu();
+      ICHECK(widen ? elem.is_bfloat16() : src.is_bfloat16())
+          << "Unsupported E8M0 SIMD conversion from " << src << " to " << elem;
+      ICHECK_EQ(op->args.size(), widen ? 4U : 6U);
+      const auto control = [&](size_t i, const char *name) {
+        return GetStringImmArg(op, i, "tl.simd.vcvt", name);
+      };
+      ICHECK_EQ(control(op->args.size() - 1, "mode"), "MODE_ZEROING")
+          << "BF16/E8M0 vcvt requires MODE_ZEROING";
+      const auto part = control(op->args.size() - 2, "part");
+      ICHECK(part == "PART_EVEN" || part == "PART_ODD");
+
+      if (!has_e8m0_vcvt_) {
+        preamble_stream_
+            << "#if defined(__NPU_ARCH__) && __NPU_ARCH__ != 9201 "
+               "&& __NPU_ARCH__ != 9202\n"
+               "#error \"BF16/E8M0 vcvt requires A6 (dav-9201/9202)\"\n"
+               "#endif\n";
+        has_e8m0_vcvt_ = true;
+      }
+
+      // The C API encodes rounding and saturation in the function name.
+      if (widen) {
+        os << "asc_e8m02bfloat16";
+      } else {
+        const auto round = control(2, "round");
+        const auto sat = control(3, "sat");
+        ICHECK(round == "ROUND_C" || round == "ROUND_Z");
+        ICHECK(sat == "RS_ENABLE" || sat == "RS_DISABLE");
+        os << "asc_bfloat162e8m0_" << (round == "ROUND_C" ? "ru" : "rz")
+           << (sat == "RS_ENABLE" ? "_sat" : "");
+      }
+      os << "(";
+      PrintExpr(op->args[0], os);
+      os << ", ";
+      PrintExpr(op->args[1], os);
+      os << ", ASC_POSITION_" << (part == "PART_EVEN" ? "EVEN" : "ODD") << ")";
+      return;
+    }
     os << "simd_inst::vcvt<";
     PrintType(elem, os);
     os << ">(";

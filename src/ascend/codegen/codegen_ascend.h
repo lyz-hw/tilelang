@@ -117,6 +117,7 @@ private:
   bool has_nd2nz_copy_included_{false};
   bool has_simd_ops_{false};
   bool has_simd_inst_included_{false};
+  bool has_e8m0_vcvt_{false};
   bool has_gm_bypass_dcache_{false};
   bool has_gm_bypass_dcache_included_{false};
   bool has_ascend_std_math_included_{false};
