@@ -59,13 +59,6 @@ bool IsVmiOp(const CallNode *op, std::string *op_name = nullptr) {
   return false;
 }
 
-// CCE exposes BF16/E8M0 conversions only through dedicated intrinsics.
-bool IsE8M0Vcvt(const CallNode *op) {
-  return op->op.same_as(tl::simd_vcvt()) && !op->args.empty() &&
-         (op->dtype.is_float8_e8m0fnu() ||
-          op->args[0].dtype().is_float8_e8m0fnu());
-}
-
 bool IsSimdMergingCall(const CallNode *op,
                        std::string *intrinsic_name = nullptr) {
   if (!op->dtype.is_void() || op->args.empty()) {
@@ -1287,43 +1280,6 @@ void CodeGenTileLangAscend::PrintSimdCall_(const Call &call,
     }
   }
   os << ")";
-}
-
-void CodeGenTileLangAscend::EmitE8M0Vcvt_(const CallNode *op,
-                                         const std::string &dst) {
-  const DataType src_dtype = op->args[0].dtype();
-  const bool widen = src_dtype.is_float8_e8m0fnu();
-  ICHECK(widen ? op->dtype.is_bfloat16() : src_dtype.is_bfloat16())
-      << "Unsupported E8M0 SIMD conversion from " << src_dtype << " to "
-      << op->dtype;
-  ICHECK_EQ(op->args.size(), widen ? 4U : 6U);
-  const auto *mode = op->args.back().as<StringImmNode>();
-  ICHECK(mode && mode->value == "MODE_ZEROING")
-      << "BF16/E8M0 vcvt requires MODE_ZEROING";
-
-  if (!has_e8m0_vcvt_) {
-    preamble_stream_ << "#if defined(__NPU_ARCH__) && __NPU_ARCH__ != 9201 "
-                        "&& __NPU_ARCH__ != 9202\n"
-                        "#error \"BF16/E8M0 vcvt requires A6 (dav-9201/9202)\"\n"
-                        "#endif\n";
-    has_e8m0_vcvt_ = true;
-  }
-
-  // Nested conversions and reinterprets can emit their own declarations.
-  const std::string src = PrintExpr(op->args[0]);
-  const std::string mask = PrintExpr(op->args[1]);
-  PrintIndent();
-  PrintType(op->dtype, stream);
-  stream << " " << dst << ";\n";
-  PrintIndent();
-  stream << (widen ? "::vcvt_e8m02bf16(" : "::vcvt_bf162e8m0(") << dst << ", "
-         << src << ", " << mask;
-  // Widening only takes part. Narrowing takes round, sat, part and mode.
-  const size_t end = widen ? 3 : op->args.size();
-  for (size_t i = 2; i < end; ++i) {
-    stream << ", " << Downcast<StringImm>(op->args[i])->value;
-  }
-  stream << ");\n";
 }
 
 bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallNode *op,
@@ -2571,16 +2527,51 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     PrintExpr(op->args[1], os);                                   // mask
     os << ", " << Downcast<StringImm>(op->args[2])->value << ")"; // mode
   }
-  // An E8M0 conversion nested inside another expression needs its own result.
-  else if (IsE8M0Vcvt(op)) {
-    const std::string result = name_supply_->FreshName("vcvt_result");
-    EmitE8M0Vcvt_(op, result);
-    os << result;
-  }
   // --- SimdVF cast: (src, mask, ...extra) ---
   else if (op->op.same_as(tl::simd_vcvt())) {
     ICHECK(op->args.size() >= 4 && op->args.size() <= 6);
     DataType elem = op->dtype.element_of();
+    const auto src = op->args[0].dtype().element_of();
+    if (elem.is_float8_e8m0fnu() || src.is_float8_e8m0fnu()) {
+      const bool widen = src.is_float8_e8m0fnu();
+      ICHECK(widen ? elem.is_bfloat16() : src.is_bfloat16())
+          << "Unsupported E8M0 SIMD conversion from " << src << " to " << elem;
+      ICHECK_EQ(op->args.size(), widen ? 4U : 6U);
+      const auto control = [&](size_t i, const char *name) {
+        return GetStringImmArg(op, i, "tl.simd.vcvt", name);
+      };
+      ICHECK_EQ(control(op->args.size() - 1, "mode"), "MODE_ZEROING")
+          << "BF16/E8M0 vcvt requires MODE_ZEROING";
+      const auto part = control(op->args.size() - 2, "part");
+      ICHECK(part == "PART_EVEN" || part == "PART_ODD");
+
+      if (!has_e8m0_vcvt_) {
+        preamble_stream_
+            << "#if defined(__NPU_ARCH__) && __NPU_ARCH__ != 9201 "
+               "&& __NPU_ARCH__ != 9202\n"
+               "#error \"BF16/E8M0 vcvt requires A6 (dav-9201/9202)\"\n"
+               "#endif\n";
+        has_e8m0_vcvt_ = true;
+      }
+
+      // The C API encodes rounding and saturation in the function name.
+      if (widen) {
+        os << "asc_e8m02bfloat16";
+      } else {
+        const auto round = control(2, "round");
+        const auto sat = control(3, "sat");
+        ICHECK(round == "ROUND_C" || round == "ROUND_Z");
+        ICHECK(sat == "RS_ENABLE" || sat == "RS_DISABLE");
+        os << "asc_bfloat162e8m0_" << (round == "ROUND_C" ? "ru" : "rz")
+           << (sat == "RS_ENABLE" ? "_sat" : "");
+      }
+      os << "(";
+      PrintExpr(op->args[0], os);
+      os << ", ";
+      PrintExpr(op->args[1], os);
+      os << ", ASC_POSITION_" << (part == "PART_EVEN" ? "EVEN" : "ODD") << ")";
+      return;
+    }
     os << "simd_inst::vcvt<";
     PrintType(elem, os);
     os << ">(";
@@ -3294,10 +3285,6 @@ void CodeGenTileLangAscend::VisitStmt_(const BindNode *op) {
       }
     }
     if (const auto *call = op->value.as<CallNode>()) {
-      if (IsE8M0Vcvt(call)) {
-        EmitE8M0Vcvt_(call, vid);
-        return;
-      }
       // simd_pset/pge(elem_width_bits, dist) -> vector_bool vid = p*_bXX(dist);
       if (call->op.same_as(tl::simd_pset()) ||
           call->op.same_as(tl::simd_pge())) {

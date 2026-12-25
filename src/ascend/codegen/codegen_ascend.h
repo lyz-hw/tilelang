@@ -136,7 +136,6 @@ private:
   void EmitPhiloxVectorFloat(std::ostream &os, const std::string &distribution,
                              int lanes);
   bool EmitSimdMergingCall(const CallNode *op, std::ostream &os);
-  void EmitE8M0Vcvt_(const CallNode *op, const std::string &dst);
   std::string ResolveSimdIntrinsicName_(const Call &call,
                                         DataType result_dtype) const;
   void PrintSimdCall_(const Call &call, size_t num_expr_args, std::ostream &os);
