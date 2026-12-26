@@ -1313,7 +1313,7 @@ def vcvt(
     part_x2 = ("PART_EVEN", "PART_ODD")
     part_x4 = ("PART_P0", "PART_P1", "PART_P2", "PART_P3")
     if isinstance(part, tirx.IntImm):
-        part = bool(part.value) if str(part.dtype) == "bool" else int(part.value)
+        part = int(part.value)
 
     modes = ("MODE_ZEROING", "MODE_MERGING")
     if mode not in modes:
@@ -1354,8 +1354,6 @@ def vcvt(
     if (src_dtype, target_dtype) in (("bfloat16", "float8_e8m0fnu"), ("float8_e8m0fnu", "bfloat16")):
         if mode != "MODE_ZEROING":
             raise ValueError("BF16/E8M0 vcvt requires MODE_ZEROING")
-        if isinstance(part, bool) or not isinstance(part, int) or part not in (0, 1):
-            raise ValueError("BF16/E8M0 vcvt requires part 0 or 1")
         if target_dtype == "float8_e8m0fnu" and round not in ("ROUND_C", "ROUND_Z"):
             raise ValueError("BF16 to E8M0 vcvt requires ROUND_C or ROUND_Z")
 
