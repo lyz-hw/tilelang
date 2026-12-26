@@ -117,7 +117,6 @@ private:
   bool has_nd2nz_copy_included_{false};
   bool has_simd_ops_{false};
   bool has_simd_inst_included_{false};
-  bool has_e8m0_vcvt_{false};
   bool has_gm_bypass_dcache_{false};
   bool has_gm_bypass_dcache_included_{false};
   bool has_ascend_std_math_included_{false};
@@ -136,7 +135,6 @@ private:
   void EmitPhiloxVectorFloat(std::ostream &os, const std::string &distribution,
                              int lanes);
   bool EmitSimdMergingCall(const CallNode *op, std::ostream &os);
-  void EmitE8M0Vcvt_(const CallNode *op, const std::string &dst);
   std::string ResolveSimdIntrinsicName_(const Call &call,
                                         DataType result_dtype) const;
   void PrintSimdCall_(const Call &call, size_t num_expr_args, std::ostream &os);

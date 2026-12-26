@@ -59,13 +59,6 @@ bool IsVmiOp(const CallNode *op, std::string *op_name = nullptr) {
   return false;
 }
 
-// CANN 9.2 uses dedicated output-argument C APIs for E8M0 conversions.
-bool IsE8M0Vcvt(const CallNode *op) {
-  return op->op.same_as(tl::simd_vcvt()) && !op->args.empty() &&
-         (op->dtype.is_float8_e8m0fnu() ||
-          op->args[0].dtype().is_float8_e8m0fnu());
-}
-
 bool IsSimdMergingCall(const CallNode *op,
                        std::string *intrinsic_name = nullptr) {
   if (!op->dtype.is_void() || op->args.empty()) {
@@ -1287,62 +1280,6 @@ void CodeGenTileLangAscend::PrintSimdCall_(const Call &call,
     }
   }
   os << ")";
-}
-
-void CodeGenTileLangAscend::EmitE8M0Vcvt_(const CallNode *op,
-                                          const std::string &dst) {
-  const DataType src_dtype = op->args[0].dtype();
-  const bool widen = src_dtype.is_float8_e8m0fnu();
-  ICHECK(widen ? op->dtype.is_bfloat16() : src_dtype.is_bfloat16())
-      << "Unsupported E8M0 SIMD conversion from " << src_dtype << " to "
-      << op->dtype;
-  ICHECK_EQ(op->args.size(), widen ? 4U : 6U);
-  const auto control = [&](size_t i, const char *name) {
-    return GetStringImmArg(op, i, "tl.simd.vcvt", name);
-  };
-  ICHECK_EQ(control(op->args.size() - 1, "mode"), "MODE_ZEROING")
-      << "BF16/E8M0 vcvt requires MODE_ZEROING";
-  const auto part = control(op->args.size() - 2, "part");
-  ICHECK(part == "PART_EVEN" || part == "PART_ODD")
-      << "Invalid BF16/E8M0 part: " << part;
-
-  // The C API encodes rounding, saturation and odd-byte selection in the name.
-  std::string func;
-  if (widen) {
-    func = "asc_e8m02bfloat16";
-  } else {
-    const auto round = control(2, "round");
-    const auto sat = control(3, "sat");
-    ICHECK(round == "ROUND_C" || round == "ROUND_Z")
-        << "Invalid BF16 to E8M0 rounding mode: " << round;
-    ICHECK(sat == "RS_ENABLE" || sat == "RS_DISABLE")
-        << "Invalid BF16 to E8M0 saturation mode: " << sat;
-    func = round == "ROUND_C" ? "asc_bfloat162e8m0_ru" : "asc_bfloat162e8m0_rz";
-    if (sat == "RS_ENABLE") {
-      func += "_sat";
-    }
-  }
-  if (part == "PART_ODD") {
-    func += "_v2";
-  }
-
-  if (!has_e8m0_vcvt_) {
-    preamble_stream_
-        << "#if defined(__NPU_ARCH__) && __NPU_ARCH__ != 9201 "
-           "&& __NPU_ARCH__ != 9202\n"
-           "#error \"BF16/E8M0 vcvt requires A6 (dav-9201/9202)\"\n"
-           "#endif\n";
-    has_e8m0_vcvt_ = true;
-  }
-
-  // Nested conversions and reinterprets can emit their own declarations.
-  const std::string src = PrintExpr(op->args[0]);
-  const std::string mask = PrintExpr(op->args[1]);
-  PrintIndent();
-  PrintType(op->dtype, stream);
-  stream << " " << dst << ";\n";
-  PrintIndent();
-  stream << func << "(" << dst << ", " << src << ", " << mask << ");\n";
 }
 
 bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallNode *op,
@@ -2590,16 +2527,43 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     PrintExpr(op->args[1], os);                                   // mask
     os << ", " << Downcast<StringImm>(op->args[2])->value << ")"; // mode
   }
-  // An E8M0 conversion nested inside another expression needs its own result.
-  else if (IsE8M0Vcvt(op)) {
-    const std::string result = name_supply_->FreshName("vcvt_result");
-    EmitE8M0Vcvt_(op, result);
-    os << result;
-  }
   // --- SimdVF cast: (src, mask, ...extra) ---
   else if (op->op.same_as(tl::simd_vcvt())) {
     ICHECK(op->args.size() >= 4 && op->args.size() <= 6);
     DataType elem = op->dtype.element_of();
+    const DataType src_type = op->args[0].dtype();
+    const bool narrow = src_type.is_bfloat16() && elem.is_float8_e8m0fnu();
+    const bool widen = src_type.is_float8_e8m0fnu() && elem.is_bfloat16();
+    if (narrow || widen) {
+      // CANN 9.2 encodes the controls in the name and writes to a destination.
+      const auto control = [&](size_t i) {
+        return Downcast<StringImm>(op->args[i])->value;
+      };
+      std::string func;
+      if (narrow) {
+        func = control(2) == "ROUND_C" ? "asc_bfloat162e8m0_ru"
+                                       : "asc_bfloat162e8m0_rz";
+        if (control(3) == "RS_ENABLE") {
+          func += "_sat";
+        }
+      } else {
+        func = "asc_e8m02bfloat16";
+      }
+      if (control(op->args.size() - 2) == "PART_ODD") {
+        func += "_v2";
+      }
+
+      const std::string src = PrintExpr(op->args[0]);
+      const std::string mask = PrintExpr(op->args[1]);
+      const std::string dst = name_supply_->FreshName("vcvt_result");
+      PrintIndent();
+      PrintType(op->dtype, stream);
+      stream << " " << dst << ";\n";
+      PrintIndent();
+      stream << func << "(" << dst << ", " << src << ", " << mask << ");\n";
+      os << dst;
+      return;
+    }
     os << "simd_inst::vcvt<";
     PrintType(elem, os);
     os << ">(";
@@ -3313,10 +3277,6 @@ void CodeGenTileLangAscend::VisitStmt_(const BindNode *op) {
       }
     }
     if (const auto *call = op->value.as<CallNode>()) {
-      if (IsE8M0Vcvt(call)) {
-        EmitE8M0Vcvt_(call, vid);
-        return;
-      }
       // simd_pset/pge(elem_width_bits, dist) -> vector_bool vid = p*_bXX(dist);
       if (call->op.same_as(tl::simd_pset()) ||
           call->op.same_as(tl::simd_pge())) {
